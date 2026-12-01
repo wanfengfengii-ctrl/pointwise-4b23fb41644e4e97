@@ -3,17 +3,23 @@ import sys
 from contextlib import closing
 from pathlib import Path
 
+from delivery.handoff_delivery import DeliveryPending, seal_handoff_delivery
 from delivery.lookup import read_delivery_by_id, read_delivery_by_paper
-from delivery.seal import ensure_delivery_schema, seal_delivery
+from delivery.seal import _already_delivered, ensure_delivery_schema, seal_delivery
 from draft.preview import create_preview, revise_preview
 from draft.revisions import ensure_draft_schema, load_verified_revision
 from issue.freeze import ensure_release_schema, freeze_draft, get_release
+from issue.handoffs import (
+    ensure_teacher_handoff_schema, forward_old_outcome, handoff_status, install_handoff,
+    record_old_outcome, register_handoff,
+)
 from issue.payload import read_ticket_payload
 from issue.pickup import confirm_pickup, ensure_pickup_schema, get_pickup_payload
 from issue.tickets import ensure_ticket_schema, get_ticket, issue_ticket
 from service import ApiError, JsonHandler, JsonServer, connect, identifier, json_text, json_value, run_server, transaction
 from sheet.catalog import ensure_paper_schema, get_paper
 from sheet.mount import mount_paper
+from sheet.session import mark_paper_delivered
 
 
 def open_teacher_database(path):
@@ -26,6 +32,7 @@ def open_teacher_database(path):
             ensure_ticket_schema(db)
             ensure_pickup_schema(db)
             ensure_delivery_schema(db)
+            ensure_teacher_handoff_schema(db)
     except Exception:
         db.close()
         raise
@@ -49,17 +56,62 @@ class TeacherHandler(JsonHandler):
                                        identifier(body, 'release_id'))
                 return payload.as_json()
             case ('deliveries',):
-                return seal_delivery(db, identifier(body, 'delivery_id'), identifier(body, 'ticket_id'),
-                                     self.server.peer_url)
+                return self._seal_delivery(db, body)
             case ('internal', 'pickup-payload'):
                 return get_pickup_payload(db, read_ticket_payload(body.get('ticket'))).as_json()
             case ('internal', 'pickup-confirm'):
                 return confirm_pickup(db, identifier(body, 'ticket_id'), identifier(body, 'task_id'),
                                       identifier(body, 'paper_id'), identifier(body, 'release_id'))
+            case ('internal', 'handoffs', 'register'):
+                return register_handoff(db, body)
+            case ('internal', 'handoffs', 'install'):
+                return install_handoff(db, body)
+            case ('internal', 'handoffs', 'old-outcome'):
+                return record_old_outcome(db, body)
+            case ('internal', 'handoffs', 'source-outcome'):
+                return forward_old_outcome(db, body)
         raise ApiError(404, 'unknown_route')
+
+    def _seal_delivery(self, db, body):
+        delivery_id = identifier(body, 'delivery_id')
+        ticket_id = identifier(body, 'ticket_id')
+        previous = read_delivery_by_id(db, delivery_id, missing_ok=True)
+        if previous is not None:
+            if previous['ticket_id'] != ticket_id:
+                raise ApiError(409, 'delivery_number_conflict', delivery_id=delivery_id)
+            return previous
+        ticket = get_ticket(db, ticket_id)
+        try:
+            handoff_result = seal_handoff_delivery(db, ticket)
+        except DeliveryPending as pending:
+            raise ApiError(202, 'delivery_pending', missing=pending.missing)
+        if handoff_result is None:
+            return seal_delivery(db, delivery_id, ticket_id, self.server.peer_url)
+        existing = _already_delivered(db, delivery_id, ticket)
+        if existing is not None:
+            return existing
+        document = {
+            'delivery_id': delivery_id, 'paper_id': ticket.paper_id, 'ticket_id': ticket_id,
+            'release_id': ticket.release_id, 'receipts': handoff_result['receipts'],
+            'handoff_id': handoff_result['handoff_id'],
+            'ink_sequence': handoff_result['ink_sequence'],
+        }
+        with transaction(db):
+            existing = _already_delivered(db, delivery_id, ticket)
+            if existing is not None:
+                return existing
+            db.execute('INSERT INTO deliveries VALUES (?, ?, ?, ?, ?)', (
+                delivery_id, ticket.paper_id, ticket_id, ticket.release_id, json_text(document),
+            ))
+            mark_paper_delivered(db, ticket.paper_id, ticket_id, delivery_id)
+        return document
 
     def _lookup(self, db, path):
         match path:
+            case ('sheets', 'handoff-ready'):
+                return {'ready': True, 'session_id': self.server.session_id}
+            case ('internal', 'handoffs', handoff_id, 'status'):
+                return handoff_status(db, handoff_id)
             case ('sheets', paper_id, 'delivery'):
                 return read_delivery_by_paper(db, paper_id)
             case ('sheets', paper_id):
